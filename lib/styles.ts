@@ -54,4 +54,9 @@ export function styleCount(s: StyleValue): number {
 }
 
 /** Point-in-time vocal events, inserted inline into the text. */
-export const TAGS = ["<laugh>", "<chuckle>", "<sigh>", "<gasp>", "<breath>", "<cough>", "<short pause>", "<long pause>"]
+export const TAGS = [
+  "<laugh>", "<chuckle>", "<giggle>",
+  "<sigh>", "<gasp>", "<breath>",
+  "<cough>", "<sniff>", "<yawn>", "<throat-clearing>",
+  "<short pause>", "<long pause>",
+]
