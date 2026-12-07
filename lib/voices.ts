@@ -14,7 +14,7 @@ export const VOICES = [
   ["Alnilam", "Firm"], ["Schedar", "Even"], ["Gacrux", "Mature"], ["Pulcherrima", "Forward"],
   ["Achird", "Friendly"], ["Zubenelgenubi", "Casual"], ["Vindemiatrix", "Gentle"], ["Sadachbia", "Lively"],
   ["Sadaltager", "Knowledgeable"], ["Sulafat", "Warm"],
-].map(([value, tone]) => ({ value, label: `${value} — ${tone}` }))
+].map(([value, tone]) => ({ value, tone, label: `${value} — ${tone}` }))
 
 export type Turn = { speaker: string; text: string; style?: string }
 export type Speaker = { name: string; voice: string }
