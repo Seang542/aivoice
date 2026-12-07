@@ -7,6 +7,8 @@ export type StoredClip = {
   label: string
   request: TtsRequest
   blob: Blob
+  /** How many requests the clip was generated in. */
+  parts?: number
 }
 
 const DB = "aivoice"

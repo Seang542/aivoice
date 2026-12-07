@@ -27,12 +27,14 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Separator } from "@/components/ui/separator"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { CHUNK_CHARS, MAX_TOTAL_CHARS, splitRequest, splitText, splitTurns } from "@/lib/chunking"
 import { clearClips, deleteClip, loadClips, saveClip, type StoredClip } from "@/lib/clip-store"
 import { EMPTY_STYLE, styleFromString, styleToString, TAGS, type StyleValue } from "@/lib/styles"
 import { cn } from "@/lib/utils"
+import { concatWavs } from "@/lib/wav"
 import { VOICES, type ModelId, type TtsRequest } from "@/lib/voices"
 
-const MAX_CHARS = 5000
+const MAX_CHARS = MAX_TOTAL_CHARS
 const SPEAKER_COLORS = ["bg-sky-500", "bg-amber-500"] as const
 
 const MODEL_CARDS: { value: ModelId; title: string; desc: string }[] = [
@@ -85,6 +87,8 @@ export function VoiceStudio() {
   ])
 
   const [loading, setLoading] = useState(false)
+  const [progress, setProgress] = useState<{ done: number; total: number; note?: string } | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
   const [previewing, setPreviewing] = useState<string | null>(null)
   const [clips, setClips] = useState<Clip[]>([])
   const [newestId, setNewestId] = useState<string | null>(null)
@@ -110,6 +114,12 @@ export function VoiceStudio() {
   }, [])
 
   const totalChars = mode === "single" ? text.length : lines.reduce((n, l) => n + l.text.length, 0)
+  const partCount =
+    totalChars <= CHUNK_CHARS
+      ? 1
+      : mode === "single"
+        ? splitText(text).length
+        : splitTurns(lines.filter((l) => l.text.trim()).map((l) => ({ speaker: String(l.speaker), text: l.text }))).length
   const speakerName = (i: 0 | 1) => names[i].trim() || (i ? "B" : "A")
   const updateLine = (id: string, patch: Partial<Line>) =>
     setLines((ls) => ls.map((l) => (l.id === id ? { ...l, ...patch } : l)))
@@ -149,14 +159,38 @@ export function VoiceStudio() {
     return { model, mode, turns, speakers: n.map((name, i) => ({ name, voice: voices[i] })) }
   }
 
-  async function callTts(req: TtsRequest): Promise<Blob> {
+  async function callTts(req: TtsRequest, signal?: AbortSignal): Promise<Blob> {
     const res = await fetch("/api/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(req),
+      signal,
     })
-    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`)
+    if (!res.ok) {
+      const err = new Error((await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`) as Error & { status?: number }
+      err.status = res.status
+      throw err
+    }
     return res.blob()
+  }
+
+  /** Retries rate limits (429) and server errors; other errors fail at once. */
+  async function callWithRetry(req: TtsRequest, signal: AbortSignal, onWait: (s: number) => void): Promise<Blob> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await callTts(req, signal)
+      } catch (e) {
+        const status = (e as { status?: number }).status ?? 0
+        const retryable = status === 429 || status >= 500 || status === 0
+        if (signal.aborted || !retryable || attempt >= 4) throw e
+        const wait = (status === 429 ? 20 : 3) * attempt
+        onWait(wait)
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, wait * 1000)
+          signal.addEventListener("abort", () => (clearTimeout(t), reject(e)), { once: true })
+        })
+      }
+    }
   }
 
   const generate = useCallback(async () => {
@@ -169,19 +203,35 @@ export function VoiceStudio() {
     }
     setLoading(true)
     const t0 = performance.now()
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     try {
-      const blob = await callTts(req)
+      const parts = splitRequest(req)
+      const blobs: Blob[] = []
+      for (const [i, part] of parts.entries()) {
+        setProgress({ done: i, total: parts.length })
+        blobs.push(
+          await callWithRetry(part, ctrl.signal, (s) =>
+            setProgress({ done: i, total: parts.length, note: `Busy or rate-limited, retrying in ${s}s…` })
+          )
+        )
+      }
+      setProgress({ done: parts.length, total: parts.length, note: "Joining parts…" })
+      const blob = await concatWavs(blobs)
       const label =
         req.mode === "single" ? req.text : req.turns.map((t) => `${t.speaker}: ${t.text}`).join("  ·  ")
-      const clip: StoredClip = { id: uid(), createdAt: Date.now(), label, request: req, blob }
+      const clip: StoredClip = { id: uid(), createdAt: Date.now(), label, request: req, blob, parts: parts.length }
       saveClip(clip).catch(() => toast.warning("Couldn't save this clip in the browser."))
       setClips((c) => [{ ...clip, url: URL.createObjectURL(blob) }, ...c])
       setNewestId(clip.id)
       toast.success(`Done in ${((performance.now() - t0) / 1000).toFixed(1)}s`)
     } catch (e) {
-      toast.error((e as Error).message)
+      if (ctrl.signal.aborted) toast.info("Generation cancelled.")
+      else toast.error((e as Error).message)
     } finally {
       setLoading(false)
+      setProgress(null)
+      abortRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, model, text, voice, style, names, voices, lines, totalChars])
@@ -355,17 +405,38 @@ export function VoiceStudio() {
               <div className="flex flex-wrap items-center gap-3">
                 <Button size="lg" onClick={generate} disabled={loading}>
                   {loading ? <Loader2Icon className="animate-spin" /> : <SparklesIcon />}
-                  {loading ? "Generating…" : "Generate voice"}
+                  {loading
+                    ? progress && progress.total > 1
+                      ? `Part ${Math.min(progress.done + 1, progress.total)} of ${progress.total}…`
+                      : "Generating…"
+                    : "Generate voice"}
                 </Button>
+                {loading && (
+                  <Button variant="outline" size="lg" onClick={() => abortRef.current?.abort()}>
+                    <XIcon /> Cancel
+                  </Button>
+                )}
                 <span className="hidden text-xs text-muted-foreground sm:inline">
                   or press <kbd className="rounded border bg-muted px-1 font-mono">Ctrl</kbd> +{" "}
                   <kbd className="rounded border bg-muted px-1 font-mono">Enter</kbd>
                 </span>
                 <span className={cn("ml-auto font-mono text-xs tabular-nums",
                   totalChars > MAX_CHARS ? "text-destructive" : "text-muted-foreground")}>
+                  {partCount > 1 && <span className="mr-2 font-sans">{partCount} parts ·</span>}
                   {totalChars.toLocaleString()} / {MAX_CHARS.toLocaleString()}
                 </span>
               </div>
+              {progress && progress.total > 1 && (
+                <div className="flex flex-col gap-1.5">
+                  <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                    <div className="h-full bg-primary transition-all"
+                      style={{ width: `${(progress.done / progress.total) * 100}%` }} />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {progress.note ?? `${progress.done} of ${progress.total} parts done`}
+                  </p>
+                </div>
+              )}
             </CardContent>
           </Card>
 
@@ -404,6 +475,7 @@ export function VoiceStudio() {
                   <AudioPlayer src={c.url} autoPlay={c.id === newestId} />
                   <div className="flex flex-wrap gap-1.5">
                     <Badge variant="secondary">{c.request.model.includes("lite") ? "Flash-Lite" : "Flash"}</Badge>
+                    {(c.parts ?? 1) > 1 && <Badge variant="secondary">{c.parts} parts</Badge>}
                     {c.request.mode === "single" ? (
                       <Badge variant="outline">{c.request.voice}</Badge>
                     ) : (
