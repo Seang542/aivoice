@@ -16,6 +16,12 @@ export const VOICES = [
   ["Sadaltager", "Knowledgeable"], ["Sulafat", "Warm"],
 ].map(([value, tone]) => ({ value, tone, label: `${value} — ${tone}` }))
 
+/** Custom (replicated) voices have ids like "voice_abc123". */
+export const isCustomVoice = (v: string) => /^voice_[A-Za-z0-9_-]+$/.test(v)
+
+/** A voice cloned with Gemini Voice Replication, as returned by /api/voices. */
+export type CustomVoice = { id: string; name: string; model?: string }
+
 export type Turn = { speaker: string; text: string; style?: string }
 export type Speaker = { name: string; voice: string }
 

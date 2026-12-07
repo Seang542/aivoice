@@ -1,4 +1,4 @@
-import type { TtsRequest, Turn } from "@/lib/voices"
+import { isCustomVoice, type TtsRequest, type Turn } from "@/lib/voices"
 
 /**
  * Long scripts are generated in parts: shorter requests keep the voice consistent, stay far
@@ -76,5 +76,14 @@ export function splitTurns(turns: Turn[], maxChars = CHUNK_CHARS, maxLines = CHU
 /** Turn one (possibly long) request into the list of requests to send. */
 export function splitRequest(req: TtsRequest): TtsRequest[] {
   if (req.mode === "single") return splitText(req.text).map((text) => ({ ...req, text }))
+  // Gemini can't mix custom voices into one 2-speaker request, so each line becomes its own request.
+  if (req.speakers.some((s) => isCustomVoice(s.voice))) {
+    const voiceOf = Object.fromEntries(req.speakers.map((s) => [s.name, s.voice]))
+    return req.turns.flatMap((t) =>
+      splitText(t.text).map((text): TtsRequest => ({
+        model: req.model, mode: "single", text, voice: voiceOf[t.speaker], style: t.style,
+      }))
+    )
+  }
   return splitTurns(req.turns).map((turns) => ({ ...req, turns }))
 }

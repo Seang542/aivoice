@@ -1,6 +1,6 @@
 import "server-only"
 
-import { MODELS, VOICES, type TtsRequest } from "@/lib/voices"
+import { isCustomVoice, MODELS, VOICES, type TtsRequest } from "@/lib/voices"
 
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 const MAX_CHARS = 5000
@@ -11,6 +11,10 @@ export class TtsError extends Error {
     super(message)
   }
 }
+
+/** Prebuilt voices go by name; custom (replicated) voices by their voice_... id. */
+const voiceConfig = (voice: string) =>
+  isCustomVoice(voice) ? { voice } : { prebuiltVoiceConfig: { voiceName: voice } }
 
 function buildBody(req: TtsRequest) {
   if (req.mode === "multi") {
@@ -33,7 +37,7 @@ function buildBody(req: TtsRequest) {
           multiSpeakerVoiceConfig: {
             speakerVoiceConfigs: req.speakers.map((s) => ({
               speaker: s.name,
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: s.voice } },
+              voiceConfig: voiceConfig(s.voice),
             })),
           },
         },
@@ -48,7 +52,7 @@ function buildBody(req: TtsRequest) {
     }],
     generationConfig: {
       responseModalities: ["AUDIO"],
-      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: req.voice } } },
+      speechConfig: { voiceConfig: voiceConfig(req.voice) },
     },
   }
 }
@@ -56,7 +60,10 @@ function buildBody(req: TtsRequest) {
 function validate(req: TtsRequest) {
   if (!MODELS.some((m) => m.value === req.model)) throw new TtsError("Unknown model.")
   const voices = req.mode === "multi" ? req.speakers.map((s) => s.voice) : [req.voice]
-  if (voices.some((v) => !voiceNames.has(v))) throw new TtsError("Unknown voice.")
+  if (voices.some((v) => !voiceNames.has(v) && !isCustomVoice(v))) throw new TtsError("Unknown voice.")
+  // Gemini only accepts prebuilt voices in a 2-speaker request; the client sends custom-voice dialogue line by line.
+  if (req.mode === "multi" && voices.some(isCustomVoice))
+    throw new TtsError("Custom voices can't be used in a 2-speaker request. Send each line separately.")
   const chars = req.mode === "multi" ? req.turns.reduce((n, t) => n + t.text.length, 0) : req.text.length
   if (chars > MAX_CHARS) throw new TtsError(`Text is too long (max ${MAX_CHARS} characters).`)
 }

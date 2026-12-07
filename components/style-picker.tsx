@@ -41,14 +41,14 @@ export function StylePicker({
         <Input
           value={value.custom}
           onChange={(e) => onChange({ ...value, custom: e.target.value })}
-          placeholder="Custom style (optional), e.g. proud but nervous"
+          placeholder="Your own style, e.g. tired but happy"
         />
       )}
       {!compact && (
         <p className={cn("text-xs", tooMany ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground")}>
           {tooMany
             ? `${styleCount(value)} styles — more than ${STYLE_SOFT_LIMIT} can make the voice drift. Try fewer.`
-            : "You can combine styles. 1–3 works best."}
+            : "Pick presets and/or type your own (separate with commas). 1–3 works best."}
         </p>
       )}
     </div>

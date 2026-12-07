@@ -16,7 +16,6 @@ import { toast } from "sonner"
 
 import { AudioPlayer } from "@/components/audio-player"
 import { StylePicker } from "@/components/style-picker"
-import { ThemeToggle } from "@/components/theme-toggle"
 import { InfiniteCombobox } from "@/components/widgets/infinite-combobox"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -32,7 +31,7 @@ import { clearClips, deleteClip, loadClips, saveClip, type StoredClip } from "@/
 import { EMPTY_STYLE, styleFromString, styleToString, TAGS, type StyleValue } from "@/lib/styles"
 import { cn } from "@/lib/utils"
 import { concatWavs } from "@/lib/wav"
-import { VOICES, type ModelId, type TtsRequest } from "@/lib/voices"
+import { isCustomVoice, VOICES, type CustomVoice, type ModelId, type TtsRequest } from "@/lib/voices"
 
 const MAX_CHARS = MAX_TOTAL_CHARS
 const SPEAKER_COLORS = ["bg-sky-500", "bg-amber-500"] as const
@@ -49,22 +48,35 @@ const uid = () => crypto.randomUUID()
 
 const voiceItem = (item: Record<string, unknown>) => (
   <span className="flex min-w-0 items-baseline gap-2">
-    <span className="font-medium">{String(item.value)}</span>
+    <span className="truncate font-medium">{String(item.name)}</span>
     <span className="truncate text-xs text-muted-foreground">{String(item.tone)}</span>
   </span>
 )
 
-function VoiceSelect({ value, onChange, className }: { value: string; onChange: (v: string) => void; className?: string }) {
+const PREBUILT_ITEMS = VOICES.map((v) => ({ ...v, name: v.value, group: "Gemini voices" }))
+
+function VoiceSelect({ value, onChange, custom, className }: {
+  value: string
+  onChange: (v: string) => void
+  custom: CustomVoice[]
+  className?: string
+}) {
+  const items = [
+    ...custom.map((c) => ({ value: c.id, name: c.name, tone: "My voice", label: `${c.name} — My voice`, group: "My voices" })),
+    ...PREBUILT_ITEMS,
+  ]
   return (
     <InfiniteCombobox
-      items={VOICES}
+      items={items}
       valueKey="value"
       labelKey="label"
+      groupKey={custom.length ? "group" : undefined}
       value={value}
       onChange={(v) => v && onChange(v)}
       renderItem={voiceItem}
       renderSelected={voiceItem}
       searchPlaceholder="Search voice or tone..."
+      initialSelectedLabel={isCustomVoice(value) ? "My voice" : undefined}
       className={className}
       aria-label="Voice"
     />
@@ -91,6 +103,20 @@ export function VoiceStudio() {
   const abortRef = useRef<AbortController | null>(null)
   const [previewing, setPreviewing] = useState<string | null>(null)
   const [clips, setClips] = useState<Clip[]>([])
+  const [customVoices, setCustomVoices] = useState<CustomVoice[]>([])
+
+  // Load cloned voices (fails quietly on free-tier projects) and honour /?voice=voice_... from My Voice.
+  useEffect(() => {
+    fetch("/api/voices")
+      .then((r) => (r.ok ? r.json() : { voices: [] }))
+      .then((j) => setCustomVoices(j.voices ?? []))
+      .catch(() => {})
+    const v = new URLSearchParams(window.location.search).get("voice")
+    if (v && isCustomVoice(v)) {
+      setVoice(v)
+      setMode("single")
+    }
+  }, [])
   const [newestId, setNewestId] = useState<string | null>(null)
 
   // The text field that last had focus ("single" or a line id), so tag buttons know where to insert.
@@ -296,7 +322,7 @@ export function VoiceStudio() {
 
   const voiceRow = (value: string, onChange: (v: string) => void) => (
     <div className="flex gap-2">
-      <VoiceSelect value={value} onChange={onChange} className="min-w-0 flex-1" />
+      <VoiceSelect value={value} onChange={onChange} custom={customVoices} className="min-w-0 flex-1" />
       <Button variant="outline" size="icon" aria-label={`Preview ${value}`} title="Preview this voice"
         disabled={previewing !== null} onClick={() => previewVoice(value)}>
         {previewing === value ? <Loader2Icon className="animate-spin" /> : <Volume2Icon />}
@@ -305,20 +331,7 @@ export function VoiceStudio() {
   )
 
   return (
-    <div className="min-h-svh bg-muted/40" onKeyDown={onKeyDown}>
-      <header className="sticky top-0 z-10 border-b bg-background/80 backdrop-blur">
-        <div className="mx-auto flex h-14 max-w-6xl items-center gap-3 px-4">
-          <div className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-            <AudioLinesIcon className="size-4" />
-          </div>
-          <div className="flex-1">
-            <h1 className="text-sm font-semibold leading-none">AI Voice</h1>
-            <p className="text-xs text-muted-foreground">Gemini 3.8 TTS · ລາວ, English, ไทย + 130 languages</p>
-          </div>
-          <ThemeToggle />
-        </div>
-      </header>
-
+    <div onKeyDown={onKeyDown}>
       <main className="mx-auto grid max-w-6xl gap-6 p-4 py-6 lg:grid-cols-[1fr_340px]">
         {/* ---------- Editor ---------- */}
         <div className="flex min-w-0 flex-col gap-6">
