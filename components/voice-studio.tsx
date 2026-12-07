@@ -31,6 +31,10 @@ import { clearClips, deleteClip, loadClips, saveClip, type StoredClip } from "@/
 import { EMPTY_STYLE, styleFromString, styleToString, TAGS, type StyleValue } from "@/lib/styles"
 import { cn } from "@/lib/utils"
 import { concatWavs } from "@/lib/wav"
+import { MY_VOICE_ENABLED } from "@/lib/features"
+import {
+  addUsage, classifyError, FREE_RPD, getUsage, markExhausted, onUsageChange, resetTimeLabel, type Usage,
+} from "@/lib/quota"
 import { isCustomVoice, VOICES, type CustomVoice, type ModelId, type TtsRequest } from "@/lib/voices"
 
 const MAX_CHARS = MAX_TOTAL_CHARS
@@ -107,10 +111,11 @@ export function VoiceStudio() {
 
   // Load cloned voices (fails quietly on free-tier projects) and honour /?voice=voice_... from My Voice.
   useEffect(() => {
-    fetch("/api/voices")
-      .then((r) => (r.ok ? r.json() : { voices: [] }))
-      .then((j) => setCustomVoices(j.voices ?? []))
-      .catch(() => {})
+    if (MY_VOICE_ENABLED)
+      fetch("/api/voices")
+        .then((r) => (r.ok ? r.json() : { voices: [] }))
+        .then((j) => setCustomVoices(j.voices ?? []))
+        .catch(() => {})
     const v = new URLSearchParams(window.location.search).get("voice")
     if (v && isCustomVoice(v)) {
       setVoice(v)
@@ -118,6 +123,15 @@ export function VoiceStudio() {
     }
   }, [])
   const [newestId, setNewestId] = useState<string | null>(null)
+
+  // Free-tier requests used today (counted in this browser).
+  const [usage, setUsage] = useState<Usage>({})
+  useEffect(() => {
+    const sync = () => setUsage(getUsage())
+    sync()
+    return onUsageChange(sync)
+  }, [])
+  const remaining = (m: ModelId) => Math.max(0, FREE_RPD - (usage[m] ?? 0))
 
   // The text field that last had focus ("single" or a line id), so tag buttons know where to insert.
   const lastField = useRef<string | null>(null)
@@ -193,10 +207,24 @@ export function VoiceStudio() {
       signal,
     })
     if (!res.ok) {
-      const err = new Error((await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`) as Error & { status?: number }
+      const message = (await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`
+      const q = classifyError(res.status, message)
+      if (q.kind === "daily") {
+        markExhausted(req.model)
+        const other = MODEL_CARDS.find((m) => m.value !== req.model)!
+        const err = new Error(
+          `Free daily limit reached for ${MODEL_CARDS.find((m) => m.value === req.model)!.title} ` +
+            `(${FREE_RPD} requests/day). Switch to ${other.title} or try again after ${resetTimeLabel()}.`
+        ) as Error & { quota?: string }
+        err.quota = "daily"
+        throw err
+      }
+      const err = new Error(message) as Error & { status?: number; retryAfter?: number }
       err.status = res.status
+      err.retryAfter = q.retryAfter
       throw err
     }
+    addUsage(req.model)
     return res.blob()
   }
 
@@ -206,10 +234,11 @@ export function VoiceStudio() {
       try {
         return await callTts(req, signal)
       } catch (e) {
-        const status = (e as { status?: number }).status ?? 0
-        const retryable = status === 429 || status >= 500 || status === 0
-        if (signal.aborted || !retryable || attempt >= 4) throw e
-        const wait = (status === 429 ? 20 : 3) * attempt
+        const { status = 0, retryAfter, quota } = e as { status?: number; retryAfter?: number; quota?: string }
+        // Daily quota: waiting won't help. Per-minute limit (free tier: 3/min): wait as Google asks.
+        const retryable = !quota && (status === 429 || status >= 500 || status === 0)
+        if (signal.aborted || !retryable || attempt >= (status === 429 ? 6 : 4)) throw e
+        const wait = status === 429 ? (retryAfter ?? 21) : 3 * attempt
         onWait(wait)
         await new Promise<void>((resolve, reject) => {
           const t = setTimeout(resolve, wait * 1000)
@@ -233,12 +262,19 @@ export function VoiceStudio() {
     abortRef.current = ctrl
     try {
       const parts = splitRequest(req)
+      const left = remaining(req.model)
+      if (parts.length > left)
+        throw new Error(
+          left === 0
+            ? `No free requests left today for this model. Switch model or try again after ${resetTimeLabel()}.`
+            : `This script needs ${parts.length} requests but only about ${left} free requests are left today for this model. Shorten it or switch model.`
+        )
       const blobs: Blob[] = []
       for (const [i, part] of parts.entries()) {
         setProgress({ done: i, total: parts.length })
         blobs.push(
           await callWithRetry(part, ctrl.signal, (s) =>
-            setProgress({ done: i, total: parts.length, note: `Busy or rate-limited, retrying in ${s}s…` })
+            setProgress({ done: i, total: parts.length, note: `Free limit is ${3} requests per minute — waiting ${s}s, then continuing…` })
           )
         )
       }
@@ -265,8 +301,15 @@ export function VoiceStudio() {
   async function previewVoice(v: string) {
     setPreviewing(v)
     try {
-      const sample = `ສະບາຍດີ, ນີ້ແມ່ນສຽງ ${v}. Hello, this is ${v}.`
-      const blob = await callTts({ model: "gemini-3.8-flash-lite-tts", mode: "single", text: sample, voice: v })
+      // Previews are cached in the browser so each voice costs one free request, once.
+      const cache = await caches.open("aivoice-previews")
+      const key = `/preview/${v}`
+      let blob = await (await cache.match(key))?.blob()
+      if (!blob) {
+        const sample = `ສະບາຍດີ, ນີ້ແມ່ນສຽງ ${v}. Hello, this is ${v}.`
+        blob = await callTts({ model: "gemini-3.8-flash-lite-tts", mode: "single", text: sample, voice: v })
+        await cache.put(key, new Response(blob, { headers: { "Content-Type": "audio/wav" } }))
+      }
       const url = URL.createObjectURL(blob)
       const a = new Audio(url)
       a.onended = () => URL.revokeObjectURL(url)
@@ -516,16 +559,23 @@ export function VoiceStudio() {
             <CardContent className="flex flex-col gap-5">
               <div className="flex flex-col gap-2">
                 <Label>Model</Label>
+                <p className="-mt-1 text-xs text-muted-foreground">
+                  Free tier: {FREE_RPD} requests/day per model, 3/minute. Resets at {resetTimeLabel()}.
+                </p>
                 <RadioGroup value={model} onValueChange={(v) => setModel(v as ModelId)} className="gap-2">
                   {MODEL_CARDS.map((m) => (
                     <label key={m.value}
                       className={cn("flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition-colors hover:bg-muted/50",
                         model === m.value && "border-primary bg-muted/50")}>
                       <RadioGroupItem value={m.value} className="mt-0.5" />
-                      <div>
+                      <div className="flex-1">
                         <div className="text-sm font-medium">{m.title}</div>
                         <div className="text-xs text-muted-foreground">{m.desc}</div>
                       </div>
+                      <Badge variant={remaining(m.value) === 0 ? "destructive" : "outline"} className="tabular-nums"
+                        title="Free requests left today (counted in this browser)">
+                        {remaining(m.value)}/{FREE_RPD} left
+                      </Badge>
                     </label>
                   ))}
                 </RadioGroup>

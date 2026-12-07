@@ -4,8 +4,9 @@ import { isCustomVoice, type TtsRequest, type Turn } from "@/lib/voices"
  * Long scripts are generated in parts: shorter requests keep the voice consistent, stay far
  * below the model's ~10-minute output cap, and a failed part can be retried on its own.
  */
-export const CHUNK_CHARS = 1000
-export const CHUNK_LINES = 12
+// Bigger parts = fewer requests (free tier: ~10/day); still far under the ~10-minute output cap.
+export const CHUNK_CHARS = 2000
+export const CHUNK_LINES = 20
 /** Total script limit across all parts. */
 export const MAX_TOTAL_CHARS = 50000
 

@@ -5,11 +5,12 @@ import { usePathname } from "next/navigation"
 import { AudioLinesIcon } from "lucide-react"
 
 import { ThemeToggle } from "@/components/theme-toggle"
+import { MY_VOICE_ENABLED } from "@/lib/features"
 import { cn } from "@/lib/utils"
 
 const NAV = [
   { href: "/", label: "Studio" },
-  { href: "/my-voice", label: "My Voice" },
+  ...(MY_VOICE_ENABLED ? [{ href: "/my-voice", label: "My Voice" }] : []),
 ]
 
 export function AppHeader() {
